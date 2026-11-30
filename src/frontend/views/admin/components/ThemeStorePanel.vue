@@ -16,12 +16,6 @@
           <span class="theme-current-label">{{ trans.currentTheme }}</span>
           <span class="theme-current-value">{{ currentThemeLabel }}</span>
         </div>
-        <button
-          v-if="currentThemeUrl"
-          @click="clearTheme"
-          class="btn btn-sm"
-          :disabled="applyingThemeId === '__builtin__'"
-        >↩ {{ trans.useBuiltinTheme }}</button>
       </div>
 
       <div class="theme-custom mb-4">
@@ -49,11 +43,13 @@
             class="btn btn-primary"
             :disabled="!customThemeUrl || applyingThemeId === '__custom__'"
           >⇄ {{ applyingThemeId === '__custom__' ? trans.saving : trans.applyCustomTheme }}</button>
+          <button
+            v-if="currentThemeUrl"
+            @click="clearTheme"
+            class="btn"
+            :disabled="applyingThemeId === '__builtin__'"
+          >↩ {{ trans.useBuiltinTheme }}</button>
         </div>
-      </div>
-
-      <div v-if="notice" :class="notice.type === 'success' ? 'warning-box' : 'danger-box'" class="mb-4">
-        {{ notice.message }}
       </div>
 
       <div v-if="loading" class="theme-loading">
@@ -130,6 +126,13 @@
                 </option>
               </select>
             </div>
+            <div v-else-if="canLoadThemeVersions(theme)" class="theme-version-selector">
+              <button
+                @click="loadThemeVersions(theme)"
+                class="btn btn-sm version-load-btn"
+                :disabled="isThemeVersionsLoading(theme)"
+              >{{ isThemeVersionsLoading(theme) ? trans.themeLoadingVersions : trans.themeLoadVersions }}</button>
+            </div>
 
             <!-- 当前选中版本信息 -->
             <div v-if="getSelectedVersion(theme)" class="theme-version-info">
@@ -147,15 +150,36 @@
                 @click="previewTheme(theme)"
                 class="btn btn-sm"
                 :disabled="!getSelectedThemeUrl(theme) || previewingThemeId === theme.id"
-                :title="!getSelectedThemeUrl(theme) ? trans.themeUrlUnavailable : ''"
               >👁 {{ previewingThemeId === theme.id ? trans.saving : trans.preview }}</button>
               <button
                 @click="applyTheme(theme)"
                 class="btn btn-sm btn-primary"
                 :disabled="!getSelectedThemeUrl(theme) || applyingThemeId === theme.id"
-                :title="!getSelectedThemeUrl(theme) ? trans.themeUrlUnavailable : ''"
               >⇄ {{ applyingThemeId === theme.id ? trans.saving : trans.switchTheme }}</button>
               <a v-if="getSafeExternalUrl(theme.url)" :href="getSafeExternalUrl(theme.url)" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ {{ trans.view }}</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="theme-card theme-card-new">
+          <div class="theme-cover-wrap theme-cover-wrap-new">
+            <div class="theme-new-cover">
+              <div class="theme-new-plus">+</div>
+              <pre class="theme-new-tree">my-theme/
+├── index.html
+└── assets/</pre>
+            </div>
+          </div>
+          <div class="theme-info">
+            <div class="theme-header">
+              <h3 class="theme-title">{{ trans.themeStoreCreateTitle }}</h3>
+            </div>
+            <p class="theme-desc">{{ trans.themeStoreCreateDesc }}</p>
+            <div class="theme-space"></div>
+            <div class="theme-actions">
+              <a :href="THEME_DEV_DOC_URL" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ {{ trans.themeStoreDevDoc }}</a>
+              <a :href="THEME_AI_PROMPT_URL" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ {{ trans.themeStoreAiPrompt }}</a>
+              <a :href="THEME_SUBMIT_URL" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">↗ {{ trans.themeStoreSubmit }}</a>
             </div>
           </div>
         </div>
@@ -171,6 +195,7 @@ import { currentLang } from '../../../utils/i18n'
 import { adminApi } from '../../../utils/api'
 import { normalizeDisplayMode } from '../../../utils/displayMode'
 import { isMikusThemeEnabled } from '../../../utils/themeOptions'
+import { APPEARANCE_FIELDS } from '../../../../utils/settings'
 
 const props = defineProps({
   trans: { type: Object, required: true },
@@ -180,8 +205,13 @@ const props = defineProps({
   settings: { type: Object, default: () => ({}) }
 })
 
-const emit = defineEmits(['theme-applied', 'theme-options-applied'])
+const emit = defineEmits(['theme-applied', 'theme-options-applied', 'alert-message'])
 
+const THEME_STORE_URL = 'https://raw.githubusercontent.com/huilang-me/CFSM-Theme-Store/refs/heads/main/themes.json'
+const THEME_DEV_DOC_URL = 'https://github.com/huilang-me/CF-Server-Monitor/blob/main/theme-develop.md'
+const THEME_AI_PROMPT_URL = 'https://github.com/huilang-me/CF-Server-Monitor/blob/main/theme-ai-prompt.md'
+const THEME_SUBMIT_URL = 'https://github.com/huilang-me/CFSM-Theme-Store'
+const THEME_STORE_FETCH_TIMEOUT_MS = 8000
 const COMMIT_LIMIT = 10
 const GITHUB_FETCH_TIMEOUT_MS = 8000
 const SAFE_GITHUB_PART = /^[A-Za-z0-9._-]+$/
@@ -190,11 +220,11 @@ const themes = ref([])
 const loading = ref(false)
 const loaded = ref(false)
 const error = ref('')
-const notice = ref(null)
 const applyingThemeId = ref('')
 const previewingThemeId = ref('')
 const customThemeUrl = ref('')
 const selectedVersions = reactive({})
+const loadingVersions = reactive({})
 
 const parseThemeOptionsJson = () => {
   const raw = String(props.settings?.theme_options || '').trim()
@@ -211,28 +241,30 @@ const parseThemeOptionsJson = () => {
 
 const isMikusThemeActive = computed(() => isMikusThemeEnabled(parseThemeOptionsJson()))
 const currentThemeLabel = computed(() => isMikusThemeActive.value ? 'Mikus' : (props.currentThemeUrl || props.trans.builtinTheme))
-const mikusThemeTags = computed(() => currentLang.value === 'zh'
-  ? ['内置', 'Mikus', '樱花']
-  : ['Built-in', 'Mikus', 'Sakura']
-)
-const mikusThemeDescription = computed(() => currentLang.value === 'zh'
-  ? '内置 Mikus 模式，启用后切回默认主题，并开启 Mikus 配色、加载页与樱花动效。'
-  : 'Built-in Mikus mode. Switches back to the default theme and enables Mikus colors, loading screens, and sakura effects.'
-)
+const mikusThemeTags = computed(() => [props.trans.mikusThemeTagBuiltin, 'Mikus', props.trans.mikusThemeTagSakura])
+const mikusThemeDescription = computed(() => props.trans.mikusThemeDescription)
 
-const buildAppearanceSettings = (themeOptions) => ({
-  site_title: props.settings?.site_title || '',
-  custom_bg: props.settings?.custom_bg || '',
-  favicon: props.settings?.favicon || '',
-  custom_head: props.settings?.custom_head || '',
-  custom_script: props.settings?.custom_script || '',
-  csp_static: props.settings?.csp_static || '',
-  csp_api: props.settings?.csp_api || '',
-  display_mode: normalizeDisplayMode(props.settings?.display_mode),
-  appearance_options: {
+// Derive the appearance payload from the shared APPEARANCE_FIELDS constant so it
+// always stays in sync with the backend. The theme store re-sends appearance on
+// every apply/switch/Mikus toggle, and the backend overwrites the whole
+// appearance_options row — any omitted field would be wiped (e.g. custom_bg_mobile).
+// NOTE: this relies on props.settings carrying the current value for every field in
+// APPEARANCE_FIELDS. If a field is added to APPEARANCE_FIELDS later, make sure it is
+// also populated in the get_settings mapping in views/admin/index.vue, otherwise it
+// will be sent as '' here and effectively reset on save.
+const buildAppearanceSettings = (themeOptions) => {
+  const source = props.settings || {}
+  const settings = {}
+  for (const field of APPEARANCE_FIELDS) {
+    if (field === 'theme_options') continue
+    settings[field] = source[field] ?? ''
+  }
+  settings.display_mode = normalizeDisplayMode(source.display_mode)
+  settings.appearance_options = {
     theme_options: themeOptions
   }
-})
+  return settings
+}
 
 const initSelectedVersions = (reset = false) => {
   themes.value.forEach(theme => {
@@ -242,22 +274,69 @@ const initSelectedVersions = (reset = false) => {
   })
 }
 
+const getThemeStoreNetworkError = () => {
+  return props.trans.themeStoreNetworkError ||
+    'Unable to load the theme store. Please check network access to raw.githubusercontent.com and api.github.com, then retry.'
+}
+
+const getThemeStoreLoadFailed = () => {
+  return props.trans.themeStoreLoadFailed || 'Failed to load theme store'
+}
+
+const showThemeMessage = (message) => {
+  if (message) emit('alert-message', message)
+}
+
+const normalizeThemeStore = (data) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { schema: 1, themes: [] }
+  }
+
+  return {
+    ...data,
+    schema: data.schema || 1,
+    themes: Array.isArray(data.themes) ? data.themes : []
+  }
+}
+
+const fetchThemeStoreFromRaw = async () => {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), THEME_STORE_FETCH_TIMEOUT_MS)
+  try {
+    const res = await fetch(THEME_STORE_URL, {
+      signal: controller.signal,
+      cache: 'no-cache'
+    })
+    if (!res.ok) throw new Error(`raw.githubusercontent.com ${res.status}`)
+
+    return normalizeThemeStore(await res.json())
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+const fetchThemeStore = async () => {
+  const result = await http.get('/theme')
+  if (!result.error) return normalizeThemeStore(result.data)
+
+  return fetchThemeStoreFromRaw()
+}
+
 const loadThemes = async () => {
   if (loading.value) return
 
   loading.value = true
   error.value = ''
   try {
-    const result = await http.get('/theme')
-    if (result.error) throw new Error(result.error)
-    themes.value = Array.isArray(result.data?.themes) ? result.data.themes : []
+    const themeStore = await fetchThemeStore()
+    themes.value = themeStore.themes
     
     // 初始化选中版本为最新版本（索引0）
     initSelectedVersions(true)
     loaded.value = true
-    hydrateMissingThemeVersions()
   } catch (e) {
-    error.value = e.message || 'Failed to load themes'
+    error.value = getThemeStoreLoadFailed()
+    showThemeMessage(getThemeStoreNetworkError())
     loaded.value = false
   } finally {
     loading.value = false
@@ -277,7 +356,6 @@ const getSelectedVersion = (theme) => {
 
 const selectVersion = (themeId, idx) => {
   selectedVersions[themeId] = parseInt(idx)
-  notice.value = null
 }
 
 const getVersionTitle = (version) => {
@@ -390,7 +468,7 @@ const buildCommitVersion = (repoUrl, commit) => {
 
 const fetchThemeCommitVersions = async (theme) => {
   const source = getGithubCommitSource(theme)
-  if (!source) return []
+  if (!source) return { versions: [], failed: false }
 
   try {
     const apiUrl = new URL(`https://api.github.com/repos/${source.owner}/${source.repo}/commits`)
@@ -401,49 +479,69 @@ const fetchThemeCommitVersions = async (theme) => {
     const timeout = setTimeout(() => controller.abort(), GITHUB_FETCH_TIMEOUT_MS)
     try {
       const res = await fetch(apiUrl.href, { signal: controller.signal })
-      if (!res.ok) return []
+      if (!res.ok) return { versions: [], failed: true }
 
       const commits = await res.json()
-      if (!Array.isArray(commits)) return []
+      if (!Array.isArray(commits)) return { versions: [], failed: true }
 
-      return commits
+      const versions = commits
         .map(commit => buildCommitVersion(source.repoUrl, commit))
         .filter(Boolean)
+
+      return { versions, failed: versions.length === 0 }
     } finally {
       clearTimeout(timeout)
     }
   } catch (_) {
-    return []
+    return { versions: [], failed: true }
   }
 }
 
-const hydrateMissingThemeVersions = async () => {
-  const candidates = themes.value
-    .map((theme, index) => ({ theme, index }))
-    .filter(({ theme }) => !(theme.versions && theme.versions.length > 0) && getGithubCommitSource(theme))
+const getThemeVersionKey = (theme) => {
+  return String(theme?.id || theme?.url || theme?.title || '')
+}
 
-  if (candidates.length === 0) return
+const isThemeVersionsLoading = (theme) => {
+  return !!loadingVersions[getThemeVersionKey(theme)]
+}
 
-  const results = await Promise.allSettled(
-    candidates.map(({ theme }) => fetchThemeCommitVersions(theme))
-  )
+const canLoadThemeVersions = (theme) => {
+  return !(theme?.versions && theme.versions.length > 0) && !!getGithubCommitSource(theme)
+}
 
-  let changed = false
+const updateThemeVersions = (theme, versions) => {
+  const index = themes.value.findIndex(item => item === theme || (theme?.id && item.id === theme.id))
+  if (index < 0) return
+
   const nextThemes = [...themes.value]
+  nextThemes[index] = {
+    ...nextThemes[index],
+    versions
+  }
+  themes.value = nextThemes
 
-  results.forEach((result, resultIndex) => {
-    if (result.status !== 'fulfilled' || !result.value.length) return
-    const { theme, index } = candidates[resultIndex]
-    nextThemes[index] = {
-      ...theme,
-      versions: result.value
+  if (nextThemes[index].id) {
+    selectedVersions[nextThemes[index].id] = 0
+  }
+}
+
+const loadThemeVersions = async (theme) => {
+  if (!canLoadThemeVersions(theme)) return
+
+  const key = getThemeVersionKey(theme)
+  if (!key || loadingVersions[key]) return
+
+  loadingVersions[key] = true
+  try {
+    const result = await fetchThemeCommitVersions(theme)
+    if (result.failed || !result.versions.length) {
+      showThemeMessage(getThemeStoreNetworkError())
+      return
     }
-    changed = true
-  })
 
-  if (changed) {
-    themes.value = nextThemes
-    initSelectedVersions()
+    updateThemeVersions(theme, result.versions)
+  } finally {
+    loadingVersions[key] = false
   }
 }
 
@@ -486,13 +584,11 @@ const isCurrentTheme = (theme) => {
 
 const previewThemeUrl = async (themeUrl, previewingId) => {
   if (!themeUrl) {
-    notice.value = { type: 'error', message: props.trans.themeUrlUnavailable }
     return
   }
 
   if (previewingThemeId.value) return
   previewingThemeId.value = previewingId
-  notice.value = null
   try {
     const result = await adminApi({
       action: 'start_theme_preview',
@@ -500,19 +596,19 @@ const previewThemeUrl = async (themeUrl, previewingId) => {
     }, props.selectedApiIndex)
 
     if (result.error) {
-      notice.value = { type: 'error', message: props.trans[result.error] || result.error || props.trans.themeApplyFailed }
+      showThemeMessage(props.trans[result.error] || result.error || props.trans.themeApplyFailed)
       return
     }
 
     const previewUrl = result.data?.preview_url
     if (!previewUrl) {
-      notice.value = { type: 'error', message: props.trans.themeApplyFailed }
+      showThemeMessage(props.trans.themeApplyFailed)
       return
     }
 
     window.open(previewUrl, '_blank', 'noopener,noreferrer')
   } catch (e) {
-    notice.value = { type: 'error', message: e.message || props.trans.themeApplyFailed }
+    showThemeMessage(e.message || props.trans.themeApplyFailed)
   } finally {
     previewingThemeId.value = ''
   }
@@ -529,7 +625,7 @@ const getCustomThemeUrl = () => {
 const previewCustomTheme = async () => {
   const themeUrl = getCustomThemeUrl()
   if (!themeUrl) {
-    notice.value = { type: 'error', message: props.trans.invalidThemeUrl }
+    showThemeMessage(props.trans.invalidThemeUrl)
     return
   }
   customThemeUrl.value = themeUrl
@@ -540,7 +636,6 @@ const saveThemeUrl = async (themeUrl, applyingId) => {
   if (applyingThemeId.value) return
 
   applyingThemeId.value = applyingId
-  notice.value = null
   try {
     const themeOptions = parseThemeOptionsJson()
     delete themeOptions.mikus
@@ -554,15 +649,15 @@ const saveThemeUrl = async (themeUrl, applyingId) => {
     }, props.selectedApiIndex)
 
     if (result.error) {
-      notice.value = { type: 'error', message: props.trans[result.error] || result.error || props.trans.themeApplyFailed }
+      showThemeMessage(props.trans[result.error] || result.error || props.trans.themeApplyFailed)
       return
     }
 
     emit('theme-applied', themeUrl)
     emit('theme-options-applied', themeOptions)
-    notice.value = { type: 'success', message: props.trans.themeApplied }
+    showThemeMessage(props.trans.themeApplied)
   } catch (e) {
-    notice.value = { type: 'error', message: e.message || props.trans.themeApplyFailed }
+    showThemeMessage(e.message || props.trans.themeApplyFailed)
   } finally {
     applyingThemeId.value = ''
   }
@@ -572,7 +667,6 @@ const saveMikusTheme = async (enabled, applyingId) => {
   if (applyingThemeId.value) return
 
   applyingThemeId.value = applyingId
-  notice.value = null
   try {
     const themeOptions = parseThemeOptionsJson()
     if (enabled) {
@@ -590,15 +684,15 @@ const saveMikusTheme = async (enabled, applyingId) => {
     }, props.selectedApiIndex)
 
     if (result.error) {
-      notice.value = { type: 'error', message: props.trans[result.error] || result.error || props.trans.themeApplyFailed }
+      showThemeMessage(props.trans[result.error] || result.error || props.trans.themeApplyFailed)
       return
     }
 
     emit('theme-applied', '')
     emit('theme-options-applied', themeOptions)
-    notice.value = { type: 'success', message: props.trans.themeApplied }
+    showThemeMessage(props.trans.themeApplied)
   } catch (e) {
-    notice.value = { type: 'error', message: e.message || props.trans.themeApplyFailed }
+    showThemeMessage(e.message || props.trans.themeApplyFailed)
   } finally {
     applyingThemeId.value = ''
   }
@@ -617,7 +711,6 @@ const disableMikusTheme = async () => {
 const applyTheme = async (theme) => {
   const themeUrl = getSelectedThemeUrl(theme)
   if (!themeUrl) {
-    notice.value = { type: 'error', message: props.trans.themeUrlUnavailable }
     return
   }
   await saveThemeUrl(themeUrl, theme.id)
@@ -626,7 +719,7 @@ const applyTheme = async (theme) => {
 const applyCustomTheme = async () => {
   const themeUrl = getCustomThemeUrl()
   if (!themeUrl) {
-    notice.value = { type: 'error', message: props.trans.invalidThemeUrl }
+    showThemeMessage(props.trans.invalidThemeUrl)
     return
   }
   customThemeUrl.value = themeUrl
@@ -645,7 +738,7 @@ const getThemeDescription = (theme) => {
 
   const keys = currentLang.value === 'zh'
     ? ['zh-CN', 'en']
-    : ['en', 'zh-CN']
+    : [currentLang.value, 'en', 'zh-CN']
 
   for (const key of keys) {
     if (typeof description[key] === 'string' && description[key].trim()) {
@@ -737,6 +830,9 @@ watch(
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.5;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .theme-custom-form {
@@ -929,6 +1025,10 @@ watch(
   border-color: var(--accent-green);
 }
 
+.version-load-btn {
+  width: 100%;
+}
+
 .theme-version-info {
   margin-bottom: 10px;
   padding: 6px 8px;
@@ -970,4 +1070,56 @@ watch(
   font-size: 12px;
   padding: 6px 12px;
 }
+
+.theme-card-new {
+  border-style: dashed;
+}
+
+.theme-card-new:hover {
+  border-color: var(--accent-green);
+  background: var(--bg-hover, rgba(255, 255, 255, 0.03));
+}
+
+.theme-cover-wrap-new {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border-bottom: 1px dashed var(--border-color);
+}
+
+.theme-new-cover {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.theme-new-plus {
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--accent-green);
+  border: 1px dashed var(--accent-green);
+  border-radius: 50%;
+  opacity: 0.8;
+}
+
+.theme-new-tree {
+  margin: 0;
+  font-family: var(--terminal-font);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  opacity: 0.75;
+}
+
+.theme-card-new .theme-desc {
+  -webkit-line-clamp: 4;
+}
+
 </style>
